@@ -14,4 +14,7 @@ module.exports = {
   database_url: require_env('DATABASE_URL'),
   jwt_secret: require_env('JWT_SECRET'),
   jwt_expires_in: process.env.JWT_EXPIRES_IN ?? '8h',
+  asr_python_path: process.env.ASR_PYTHON_PATH ?? null,
+  asr_script_path: process.env.ASR_SCRIPT_PATH ?? null,
+  asr_model_path: process.env.ASR_MODEL_PATH || null,
 };

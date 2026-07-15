@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Card, StatusBadge } from '../../components/ui';
+import { Card, Button, StatusBadge } from '../../components/ui';
 import { useAuth } from '../../context/AuthContext';
 import { api_request } from '../../api/client';
 import styles from './EmployeeSessionDetailPage.module.css';
@@ -21,6 +21,46 @@ export function EmployeeSessionDetailPage() {
   const [audio_url, set_audio_url]   = useState(null);
   const [audio_loading, set_audio_loading] = useState(false);
   const [audio_error, set_audio_error]   = useState(false);
+
+  // Transcription trigger + poll state. poll_ref holds the setInterval id so
+  // it can be cleared on unmount or once a terminal status is reached.
+  const [transcribe_error, set_transcribe_error] = useState(false);
+  const poll_ref = useRef(null);
+
+  function stop_polling() {
+    if (poll_ref.current) {
+      clearInterval(poll_ref.current);
+      poll_ref.current = null;
+    }
+  }
+
+  function start_polling() {
+    stop_polling();
+    poll_ref.current = setInterval(async () => {
+      try {
+        const { data } = await api_request(`/live-sessions/${id}`, { token });
+        set_session(data.session);
+        if (data.session?.status === 'pending_review' || data.session?.status === 'failed') {
+          stop_polling();
+        }
+      } catch {
+        // transient poll failure — keep polling, the next tick may succeed
+      }
+    }, 10000);
+  }
+
+  async function handle_transcribe() {
+    set_transcribe_error(false);
+    try {
+      await api_request(`/live-sessions/${id}/transcribe`, { method: 'POST', token });
+      set_session((prev) => ({ ...prev, status: 'processing' }));
+      start_polling();
+    } catch {
+      set_transcribe_error(true);
+    }
+  }
+
+  useEffect(() => stop_polling, []);
 
   useEffect(() => {
     if (!token) return;
@@ -168,8 +208,37 @@ export function EmployeeSessionDetailPage() {
 
               <div className={styles.ai_field}>
                 <p className={styles.ai_field_label}>{t('employee.session_detail_transcript_label')}</p>
+
+                {session.audio_file_path && !session.transcript && session.status === 'processing' && (
+                  <p className={styles.transcribe_status}>
+                    <span className={styles.transcribe_spinner} aria-hidden="true" />
+                    {t('transcribe.in_progress')}
+                  </p>
+                )}
+
+                {session.audio_file_path && !session.transcript && session.status === 'failed' && (
+                  <div className={styles.transcribe_row}>
+                    <p className={styles.transcribe_error} role="alert">{t('transcribe.failed')}</p>
+                    <Button variant="secondary" size="sm" onClick={handle_transcribe}>
+                      {t('transcribe.retry_btn')}
+                    </Button>
+                  </div>
+                )}
+
+                {session.audio_file_path && !session.transcript
+                  && session.status !== 'processing' && session.status !== 'failed' && (
+                  <div className={styles.transcribe_row}>
+                    <Button variant="secondary" size="sm" onClick={handle_transcribe}>
+                      {t('transcribe.btn_label')}
+                    </Button>
+                    {transcribe_error && (
+                      <p className={styles.transcribe_error} role="alert">{t('transcribe.failed')}</p>
+                    )}
+                  </div>
+                )}
+
                 {session.transcript
-                  ? <p className={styles.ai_field_value} dir="auto">{session.transcript}</p>
+                  ? <p className={`${styles.ai_field_value} ${styles.transcript_rtl}`} dir="rtl">{session.transcript}</p>
                   : <p className={styles.ai_pending}>{t('employee.session_detail_transcript_pending')}</p>
                 }
               </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Card, StatusBadge, Button, StatusTimeline } from '../../components/ui';
@@ -17,6 +17,73 @@ export function GrievanceDetailPage() {
   const [notes, set_notes] = useState([]);
   const [loading, set_loading] = useState(true);
   const [error, set_error] = useState('');
+
+  // Transcription trigger + poll state (same pattern as EmployeeCasePage).
+  const [transcribing, set_transcribing] = useState(false);
+  const [transcribe_error, set_transcribe_error] = useState(false);
+  const [confirming, set_confirming] = useState(false);
+  const [confirm_error, set_confirm_error] = useState(false);
+  const poll_ref = useRef(null);
+
+  function stop_polling() {
+    if (poll_ref.current) {
+      clearInterval(poll_ref.current);
+      poll_ref.current = null;
+    }
+  }
+
+  function start_polling() {
+    stop_polling();
+    poll_ref.current = setInterval(async () => {
+      try {
+        const { data } = await api_request(`/grievances/${id}`, { token });
+        set_grievance(data.grievance);
+        if (data.grievance?.raw_transcript || data.grievance?.diarized_transcript) {
+          set_transcribing(false);
+          stop_polling();
+        } else if (data.grievance?.status === 'failed') {
+          set_transcribing(false);
+          set_transcribe_error(true);
+          stop_polling();
+        }
+      } catch {
+        // transient poll failure — keep polling, the next tick may succeed
+      }
+    }, 10000);
+  }
+
+  async function handle_transcribe() {
+    set_transcribe_error(false);
+    set_transcribing(true);
+    try {
+      await api_request(`/grievances/${id}/transcribe`, { method: 'POST', token });
+      start_polling();
+    } catch {
+      set_transcribing(false);
+      set_transcribe_error(true);
+    }
+  }
+
+  async function handle_confirm_transcript() {
+    set_confirm_error(false);
+    set_confirming(true);
+    try {
+      const { data } = await api_request(`/grievances/${id}/confirm-transcript`, {
+        method: 'PATCH',
+        token,
+      });
+      set_grievance((prev) => ({
+        ...prev,
+        citizen_confirmed_transcript: data.grievance.citizen_confirmed_transcript,
+      }));
+    } catch {
+      set_confirm_error(true);
+    } finally {
+      set_confirming(false);
+    }
+  }
+
+  useEffect(() => stop_polling, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -140,12 +207,33 @@ export function GrievanceDetailPage() {
 
           {/* ── Transcript ── */}
           <Card title={t('citizen.detail_section_transcript')}>
+            {grievance.audio_file_ref && !grievance.raw_transcript && transcribing && (
+              <p className={styles.transcribe_status}>
+                <span className={styles.transcribe_spinner} aria-hidden="true" />
+                {t('transcribe.in_progress')}
+              </p>
+            )}
+
+            {grievance.audio_file_ref
+              && !grievance.raw_transcript
+              && !grievance.citizen_confirmed_transcript
+              && !transcribing && (
+              <div className={styles.transcribe_row}>
+                <Button variant="secondary" size="sm" onClick={handle_transcribe}>
+                  {transcribe_error ? t('transcribe.retry_btn') : t('transcribe.btn_label')}
+                </Button>
+                {transcribe_error && (
+                  <p className={styles.transcribe_error} role="alert">{t('transcribe.failed')}</p>
+                )}
+              </div>
+            )}
+
             {grievance.raw_transcript ? (
               <div className={styles.transcript_block}>
                 <p className={styles.transcript_section_label}>
                   {t('citizen.detail_transcript_raw_label')}
                 </p>
-                <p className={styles.transcript_text} dir="auto">
+                <p className={`${styles.transcript_text} ${styles.transcript_rtl}`} dir="rtl">
                   {grievance.raw_transcript}
                 </p>
                 {grievance.diarized_transcript && (
@@ -153,16 +241,38 @@ export function GrievanceDetailPage() {
                     <p className={`${styles.transcript_section_label} ${styles.mt}`}>
                       {t('citizen.detail_transcript_diarized_label')}
                     </p>
-                    <p className={styles.transcript_text} dir="auto">
+                    <p className={`${styles.transcript_text} ${styles.transcript_rtl}`} dir="rtl">
                       {grievance.diarized_transcript}
                     </p>
                   </>
                 )}
+
+                {grievance.citizen_confirmed_transcript ? (
+                  <span className={styles.confirmed_badge}>
+                    {t('transcribe.confirmed_badge')}
+                  </span>
+                ) : (
+                  <div className={styles.transcribe_row}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={confirming}
+                      onClick={handle_confirm_transcript}
+                    >
+                      {confirming ? t('transcribe.confirming') : t('transcribe.confirm_btn')}
+                    </Button>
+                    {confirm_error && (
+                      <p className={styles.transcribe_error} role="alert">{t('transcribe.confirm_err')}</p>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
-              <p className={styles.transcript_placeholder}>
-                {t('citizen.detail_transcript_pending')}
-              </p>
+              !grievance.audio_file_ref && (
+                <p className={styles.transcript_placeholder}>
+                  {t('citizen.detail_transcript_pending')}
+                </p>
+              )
             )}
           </Card>
 

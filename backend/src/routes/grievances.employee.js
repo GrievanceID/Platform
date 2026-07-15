@@ -1,9 +1,13 @@
 'use strict';
 
 const { Router } = require('express');
+const path = require('path');
 const pool = require('../db/pool');
 const { authenticate, gate_role } = require('../middleware/auth');
 const { write_audit } = require('../db/audit');
+const { run_asr } = require('../lib/asr-runner');
+
+const uploads_dir = path.join(__dirname, '../../uploads');
 
 const router = Router();
 
@@ -23,11 +27,15 @@ router.use(authenticate, gate_role('employee'));
 
 // ---------------------------------------------------------------------------
 // GET /grievances
-// Returns only grievances routed to req.user.institution_id.
+//
+// PROTOTYPE SHORTCUT (see CLAUDE.md "Employee grievance list scoping"): the
+// institution_id filter is deliberately removed from this query only. Any
+// authenticated employee, regardless of institution, sees every grievance
+// in the list. This does NOT apply to any other route in this file — :id
+// detail, /notes, /status, /flag, /override-category, /transcribe all still
+// filter on req.user.institution_id exactly as before.
 // ---------------------------------------------------------------------------
 router.get('/', async (req, res, next) => {
-  const institution_id = req.user.institution_id; // ← token only, always
-
   try {
     const { rows } = await pool.query(
       `SELECT
@@ -43,9 +51,7 @@ router.get('/', async (req, res, next) => {
          cf.human_review_flag
        FROM grievances g
        LEFT JOIN case_files cf ON cf.grievance_id = g.id
-       WHERE g.institution_id = $1
-       ORDER BY g.created_at DESC`,
-      [institution_id]
+       ORDER BY g.created_at DESC`
     );
     // citizen_id intentionally absent — reference ID (g.id) is the only identifier returned.
     return res.json({ grievances: rows });
@@ -73,6 +79,8 @@ router.get('/:id', async (req, res, next) => {
          g.related_grievance_id,
          g.flag_reason,
          g.created_at,
+         g.citizen_confirmed_transcript,
+         s.audio_file_ref,
          s.raw_transcript,
          s.diarized_transcript,
          cf.category,
@@ -302,6 +310,68 @@ router.post('/:id/override-category', async (req, res, next) => {
     next(err);
   } finally {
     client.release();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// POST /grievances/:id/transcribe
+// Role gating: Employee, scoped to req.user.institution_id — same as every
+// other route in this file, no exception. Reviewer is deliberately excluded:
+// Reviewer's entire contract in this codebase (grievances.reviewer.js) is
+// de-identified read access plus routing decisions on the pending_review
+// queue, which only exists after transcription + categorization already ran.
+//
+// Consequence of strict institution_id scoping: a grievance is only
+// transcribable here once it has already been routed to an institution
+// (g.institution_id is set). Freshly submitted, not-yet-routed grievances
+// (institution_id IS NULL) are invisible to every Employee route in this
+// file — this endpoint does not carve out an exception, since doing so would
+// let any employee act on any citizen's unrouted grievance before routing
+// even happens, violating FR-8. Wiring transcription into the pre-routing
+// stage of the pipeline (UC-16) is a categorization-service concern, not an
+// Employee-triggered action, and out of scope for this prototype pass.
+// ---------------------------------------------------------------------------
+router.post('/:id/transcribe', async (req, res, next) => {
+  const institution_id = req.user.institution_id; // ← token only
+  const { id } = req.params;
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT g.id, g.status, s.audio_file_ref
+       FROM grievances g
+       LEFT JOIN audio_sessions s ON s.grievance_id = g.id
+       WHERE g.id = $1
+         AND g.institution_id = $2`,
+      [id, institution_id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
+
+    const grievance = rows[0];
+    if (!grievance.audio_file_ref) {
+      return res.status(400).json({ error: 'No audio file for this grievance' });
+    }
+
+    res.status(202).json({ status: 'processing' });
+
+    const wav_path = path.join(uploads_dir, grievance.audio_file_ref);
+    run_asr(wav_path)
+      .then((result) =>
+        pool.query(
+          `UPDATE audio_sessions SET raw_transcript = $1 WHERE grievance_id = $2`,
+          [result.full_text, id]
+        ).then(() =>
+          pool.query(`UPDATE grievances SET status = 'transcribed' WHERE id = $1`, [id])
+        )
+      )
+      .catch((err) => {
+        console.error(`ASR failed for grievance ${id}:`, err.message);
+        return pool.query(
+          `UPDATE grievances SET status = 'failed' WHERE id = $1`,
+          [id]
+        );
+      });
+  } catch (err) {
+    next(err);
   }
 });
 

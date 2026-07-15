@@ -3,8 +3,11 @@
 const { Router } = require('express');
 const multer = require('multer');
 const path   = require('path');
+const fs     = require('fs');
 const pool   = require('../db/pool');
 const { authenticate, require_role } = require('../middleware/auth');
+const { convert_to_wav } = require('../lib/audio-convert');
+const { run_asr } = require('../lib/asr-runner');
 
 const router = Router();
 
@@ -21,12 +24,20 @@ router.use(authenticate, require_role('employee'));
 
 // ---------------------------------------------------------------------------
 // Multer — identical setup to grievances.citizen.js: local disk only,
-// no cloud storage (NFR-1: air-gapped). Files land in /uploads; filename is
-// generated server-side and never derived from client input.
+// no cloud storage (NFR-1: air-gapped). Filename is generated server-side and
+// never derived from client input.
+//
+// Raw uploads (WebM/Opus from MediaRecorder, etc.) land in uploads/tmp/ first;
+// each handler below converts to 16kHz mono PCM16 WAV in uploads/ before
+// storing the filename, per CLAUDE.md's audio storage format requirement.
 // ---------------------------------------------------------------------------
+const uploads_dir = path.join(__dirname, '../../uploads');
+const tmp_dir = path.join(uploads_dir, 'tmp');
+fs.mkdirSync(tmp_dir, { recursive: true });
+
 const upload = multer({
   storage: multer.diskStorage({
-    destination: path.join(__dirname, '../../uploads'),
+    destination: tmp_dir,
     filename: (_req, file, cb) => {
       const safe_ext = path.extname(file.originalname).replace(/[^.a-z0-9]/gi, '');
       cb(null, `ls-${Date.now()}-${Math.random().toString(36).slice(2)}${safe_ext}`);
@@ -132,9 +143,11 @@ router.post('/', upload.single('audio'), async (req, res, next) => {
     return res.status(400).json({ error: 'duration_seconds must be a non-negative number' });
   }
 
-  const audio_file_path = req.file ? req.file.filename : null;
-
   try {
+    const audio_file_path = req.file
+      ? await convert_to_wav(req.file.path, uploads_dir)
+      : null;
+
     const { rows } = await pool.query(
       `INSERT INTO live_sessions
          (institution_id, created_by, title, status, started_at, ended_at,
@@ -208,16 +221,76 @@ router.post('/:id/audio', upload.single('audio'), async (req, res, next) => {
   }
 
   try {
+    const audio_file_path = await convert_to_wav(req.file.path, uploads_dir);
+
     const { rows } = await pool.query(
       `UPDATE live_sessions
        SET audio_file_path = $1
        WHERE id = $2
          AND institution_id = $3
        RETURNING id, audio_file_path`,
-      [req.file.filename, id, institution_id]
+      [audio_file_path, id, institution_id]
     );
     if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
     return res.json({ session: rows[0] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// POST /live-sessions/:id/transcribe
+// Role gating: Employee only (this whole router is gated with require_role
+// ('employee') at the top), scoped to req.user.institution_id — the same
+// scoping discipline as every other route in this file. A live session is
+// owned end-to-end by the institution that recorded it; there is no separate
+// review step for live sessions the way there is for citizen grievances, so
+// the recording institution's own employees are the correct (and only)
+// trigger for transcription.
+//
+// Checks audio exists, flips status to 'processing', returns 202 immediately,
+// then spawns run_combined_whisperx.py in the background (prototype shortcut —
+// see CLAUDE.md ASR integration note).
+// ---------------------------------------------------------------------------
+router.post('/:id/transcribe', async (req, res, next) => {
+  const institution_id = req.user.institution_id; // ← token only
+  const { id } = req.params;
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, audio_file_path, status
+       FROM live_sessions
+       WHERE id = $1 AND institution_id = $2`,
+      [id, institution_id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
+
+    const session = rows[0];
+    if (!session.audio_file_path) {
+      return res.status(400).json({ error: 'No audio file for this session' });
+    }
+
+    await pool.query(
+      `UPDATE live_sessions SET status = 'processing' WHERE id = $1`,
+      [id]
+    );
+    res.status(202).json({ status: 'processing' });
+
+    const wav_path = path.join(uploads_dir, session.audio_file_path);
+    run_asr(wav_path)
+      .then((result) =>
+        pool.query(
+          `UPDATE live_sessions SET transcript = $1, status = 'pending_review' WHERE id = $2`,
+          [result.full_text, id]
+        )
+      )
+      .catch((err) => {
+        console.error(`ASR failed for live_session ${id}:`, err.message);
+        return pool.query(
+          `UPDATE live_sessions SET status = 'failed' WHERE id = $1`,
+          [id]
+        );
+      });
   } catch (err) {
     next(err);
   }
