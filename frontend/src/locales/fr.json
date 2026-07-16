@@ -335,7 +335,8 @@
     "draft_banner_title": "Brouillon enregistré",
     "draft_banner_body": "Vous avez un brouillon non soumis. Voulez-vous le reprendre ou repartir de zéro ?",
     "draft_resume_btn": "Reprendre le brouillon",
-    "draft_discard_btn": "Repartir de zéro"
+    "draft_discard_btn": "Repartir de zéro",
+    "detail_section_audio": "Audio soumis"
   },
   "submit": {
     "title": "Soumettre une réclamation",
@@ -607,6 +608,8 @@
     "confirming": "Confirmation en cours...",
     "confirmed_badge": "✓ Confirmé par le citoyen",
     "pending_confirmation_note": "En attente de confirmation du citoyen",
-    "confirm_err": "Échec de la confirmation. Réessayez."
+    "confirm_err": "Échec de la confirmation. Réessayez.",
+    "timeout_msg": "Transcription en cours — rechargez la page dans quelques minutes",
+    "refresh_btn": "Recharger la page"
   }
 }

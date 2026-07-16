@@ -41,12 +41,22 @@ export function EmployeeCasePage() {
   const [notes_loading, set_notes_loading] = useState(false);
 
   // Transcription trigger + poll state. Grievances have no dedicated
-  // "processing" status value, so the in-progress state is tracked client-side
-  // and cleared once a transcript appears or the grievance status flips to
-  // 'failed'.
+  // "processing" status value, so the in-progress state is tracked
+  // client-side. Backend no longer flips grievance.status to 'failed' on ASR
+  // failure (see asr-runner.js / grievances.employee.js — failure is logged
+  // server-side only, status is left untouched so a stuck grievance is always
+  // retryable). So there is no status value to poll for on failure; instead
+  // we cap the number of polls. CPU inference on short clips can take ~3-5
+  // minutes, so the cap is generous (6 minutes) and, on expiry, does NOT
+  // claim failure — transcribe_timeout just stops polling and tells the
+  // employee to check back / refresh; transcribe_error is reserved for the
+  // POST to /transcribe itself failing.
   const [transcribing, set_transcribing] = useState(false);
   const [transcribe_error, set_transcribe_error] = useState(false);
+  const [transcribe_timeout, set_transcribe_timeout] = useState(false);
   const poll_ref = useRef(null);
+  const poll_count_ref = useRef(0);
+  const MAX_TRANSCRIBE_POLLS = 36; // 36 * 10s = 6 minutes
 
   function stop_polling() {
     if (poll_ref.current) {
@@ -57,6 +67,7 @@ export function EmployeeCasePage() {
 
   function start_polling() {
     stop_polling();
+    poll_count_ref.current = 0;
     poll_ref.current = setInterval(async () => {
       try {
         const { data } = await api_request(`/grievances/${id}`, { token });
@@ -64,19 +75,24 @@ export function EmployeeCasePage() {
         if (data.grievance?.raw_transcript || data.grievance?.diarized_transcript) {
           set_transcribing(false);
           stop_polling();
-        } else if (data.grievance?.status === 'failed') {
-          set_transcribing(false);
-          set_transcribe_error(true);
-          stop_polling();
+          return;
         }
       } catch {
         // transient poll failure — keep polling, the next tick may succeed
+      }
+
+      poll_count_ref.current += 1;
+      if (poll_count_ref.current >= MAX_TRANSCRIBE_POLLS) {
+        set_transcribing(false);
+        set_transcribe_timeout(true);
+        stop_polling();
       }
     }, 10000);
   }
 
   async function handle_transcribe() {
     set_transcribe_error(false);
+    set_transcribe_timeout(false);
     set_transcribing(true);
     try {
       await api_request(`/grievances/${id}/transcribe`, { method: 'POST', token });
@@ -84,6 +100,18 @@ export function EmployeeCasePage() {
     } catch {
       set_transcribing(false);
       set_transcribe_error(true);
+    }
+  }
+
+  async function handle_manual_refresh() {
+    try {
+      const { data } = await api_request(`/grievances/${id}`, { token });
+      set_grievance(data.grievance);
+      if (data.grievance?.raw_transcript || data.grievance?.diarized_transcript) {
+        set_transcribe_timeout(false);
+      }
+    } catch {
+      // leave the timeout notice up — the employee can retry the button again
     }
   }
 
@@ -250,7 +278,18 @@ export function EmployeeCasePage() {
               </p>
             )}
 
-            {g.audio_file_ref && !g.raw_transcript && !g.diarized_transcript && !transcribing && (
+            {g.audio_file_ref && !g.raw_transcript && !g.diarized_transcript
+              && !transcribing && transcribe_timeout && (
+              <div className={styles.transcribe_row}>
+                <p className={styles.transcribe_status}>{t('transcribe.timeout_msg')}</p>
+                <Button variant="secondary" size="sm" onClick={handle_manual_refresh}>
+                  {t('transcribe.refresh_btn')}
+                </Button>
+              </div>
+            )}
+
+            {g.audio_file_ref && !g.raw_transcript && !g.diarized_transcript
+              && !transcribing && !transcribe_timeout && (
               <div className={styles.transcribe_row}>
                 <Button variant="secondary" size="sm" onClick={handle_transcribe}>
                   {transcribe_error ? t('transcribe.retry_btn') : t('transcribe.btn_label')}

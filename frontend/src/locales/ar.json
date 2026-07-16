@@ -335,7 +335,8 @@
     "draft_banner_title": "مسودة محفوظة",
     "draft_banner_body": "لديك مسودة غير مقدمة. هل تريد استئنافها أم البدء من جديد؟",
     "draft_resume_btn": "استئناف المسودة",
-    "draft_discard_btn": "البدء من جديد"
+    "draft_discard_btn": "البدء من جديد",
+    "detail_section_audio": "الصوت المرسل"
   },
   "submit": {
     "title": "تقديم شكوى",
@@ -607,6 +608,8 @@
     "confirming": "جارٍ التأكيد...",
     "confirmed_badge": "✓ تم التأكيد من طرف المواطن",
     "pending_confirmation_note": "بانتظار تأكيد المواطن",
-    "confirm_err": "فشل التأكيد. حاول مرة أخرى."
+    "confirm_err": "فشل التأكيد. حاول مرة أخرى.",
+    "timeout_msg": "النسخ جارٍ — أعد تحميل الصفحة بعد بضع دقائق",
+    "refresh_btn": "إعادة تحميل الصفحة"
   }
 }

@@ -18,9 +18,22 @@ export function GrievanceDetailPage() {
   const [loading, set_loading] = useState(true);
   const [error, set_error] = useState('');
 
+  // Audio playback via object URL — <audio src> cannot send auth headers,
+  // so we fetch the file as a blob with Bearer token and create a local URL.
+  // Mirrors EmployeeSessionDetailPage.jsx's pattern.
+  const [audio_url, set_audio_url] = useState(null);
+  const [audio_loading, set_audio_loading] = useState(false);
+  const [audio_error, set_audio_error] = useState(false);
+
   // Transcription trigger + poll state (same pattern as EmployeeCasePage).
+  // transcribe_error: the POST to /transcribe itself failed (real error, retry makes sense).
+  // transcribe_timeout: polling gave up before a transcript showed up — CPU
+  // inference can legitimately take longer than the poll window, so this is
+  // NOT treated as a failure. The transcript is still being written to the DB;
+  // a manual refresh (or reopening the page) will pick it up once it lands.
   const [transcribing, set_transcribing] = useState(false);
   const [transcribe_error, set_transcribe_error] = useState(false);
+  const [transcribe_timeout, set_transcribe_timeout] = useState(false);
   const [confirming, set_confirming] = useState(false);
   const [confirm_error, set_confirm_error] = useState(false);
   const poll_ref = useRef(null);
@@ -32,8 +45,19 @@ export function GrievanceDetailPage() {
     }
   }
 
+  // Backend no longer flips grievance.status to 'failed' on ASR failure (see
+  // asr-runner.js / grievances.citizen.js — failure is logged server-side
+  // only, status is left untouched so a stuck grievance is always retryable).
+  // So there is no status value to poll for on failure; instead we cap the
+  // number of polls. CPU inference on short clips can take ~3-5 minutes, so
+  // the cap is generous (6 minutes) and, on expiry, does NOT claim failure —
+  // it just stops polling and tells the citizen to check back / refresh.
+  const MAX_TRANSCRIBE_POLLS = 36; // 36 * 10s = 6 minutes
+  const poll_count_ref = useRef(0);
+
   function start_polling() {
     stop_polling();
+    poll_count_ref.current = 0;
     poll_ref.current = setInterval(async () => {
       try {
         const { data } = await api_request(`/grievances/${id}`, { token });
@@ -41,19 +65,24 @@ export function GrievanceDetailPage() {
         if (data.grievance?.raw_transcript || data.grievance?.diarized_transcript) {
           set_transcribing(false);
           stop_polling();
-        } else if (data.grievance?.status === 'failed') {
-          set_transcribing(false);
-          set_transcribe_error(true);
-          stop_polling();
+          return;
         }
       } catch {
         // transient poll failure — keep polling, the next tick may succeed
+      }
+
+      poll_count_ref.current += 1;
+      if (poll_count_ref.current >= MAX_TRANSCRIBE_POLLS) {
+        set_transcribing(false);
+        set_transcribe_timeout(true);
+        stop_polling();
       }
     }, 10000);
   }
 
   async function handle_transcribe() {
     set_transcribe_error(false);
+    set_transcribe_timeout(false);
     set_transcribing(true);
     try {
       await api_request(`/grievances/${id}/transcribe`, { method: 'POST', token });
@@ -61,6 +90,18 @@ export function GrievanceDetailPage() {
     } catch {
       set_transcribing(false);
       set_transcribe_error(true);
+    }
+  }
+
+  async function handle_manual_refresh() {
+    try {
+      const { data } = await api_request(`/grievances/${id}`, { token });
+      set_grievance(data.grievance);
+      if (data.grievance?.raw_transcript || data.grievance?.diarized_transcript) {
+        set_transcribe_timeout(false);
+      }
+    } catch {
+      // leave the timeout notice up — the citizen can retry the button again
     }
   }
 
@@ -97,6 +138,24 @@ export function GrievanceDetailPage() {
         // Citizen-visible notes are returned in the same response (filtered server-side)
         set_notes(data.notes ?? []);
 
+        if (data.grievance?.audio_file_ref) {
+          set_audio_loading(true);
+          try {
+            const res = await fetch(`/api/grievances/${id}/audio`, {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (!res.ok) throw new Error('audio fetch failed');
+            const blob = await res.blob();
+            if (!cancelled) {
+              set_audio_url(URL.createObjectURL(blob));
+            }
+          } catch {
+            if (!cancelled) set_audio_error(true);
+          } finally {
+            if (!cancelled) set_audio_loading(false);
+          }
+        }
+
         if (data.grievance?.institution_id) {
           try {
             const { data: inst_data } = await api_request('/institutions', { token });
@@ -121,7 +180,11 @@ export function GrievanceDetailPage() {
       }
     }
     fetch_all();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      // Revoke object URL when component unmounts to free memory.
+      set_audio_url((prev) => { if (prev) URL.revokeObjectURL(prev); return null; });
+    };
   }, [id, token]);
 
   return (
@@ -205,6 +268,19 @@ export function GrievanceDetailPage() {
             )}
           </Card>
 
+          {/* ── Audio ── */}
+          {grievance.audio_file_ref && (
+            <Card title={t('citizen.detail_section_audio')}>
+              {audio_loading && <p className={styles.audio_loading}>…</p>}
+              {!audio_loading && audio_error && (
+                <p className={styles.muted_italic}>{t('citizen.detail_transcript_pending')}</p>
+              )}
+              {!audio_loading && !audio_error && audio_url && (
+                <audio className={styles.audio_player} controls src={audio_url} />
+              )}
+            </Card>
+          )}
+
           {/* ── Transcript ── */}
           <Card title={t('citizen.detail_section_transcript')}>
             {grievance.audio_file_ref && !grievance.raw_transcript && transcribing && (
@@ -217,7 +293,21 @@ export function GrievanceDetailPage() {
             {grievance.audio_file_ref
               && !grievance.raw_transcript
               && !grievance.citizen_confirmed_transcript
-              && !transcribing && (
+              && !transcribing
+              && transcribe_timeout && (
+              <div className={styles.transcribe_row}>
+                <p className={styles.transcribe_status}>{t('transcribe.timeout_msg')}</p>
+                <Button variant="secondary" size="sm" onClick={handle_manual_refresh}>
+                  {t('transcribe.refresh_btn')}
+                </Button>
+              </div>
+            )}
+
+            {grievance.audio_file_ref
+              && !grievance.raw_transcript
+              && !grievance.citizen_confirmed_transcript
+              && !transcribing
+              && !transcribe_timeout && (
               <div className={styles.transcribe_row}>
                 <Button variant="secondary" size="sm" onClick={handle_transcribe}>
                   {transcribe_error ? t('transcribe.retry_btn') : t('transcribe.btn_label')}

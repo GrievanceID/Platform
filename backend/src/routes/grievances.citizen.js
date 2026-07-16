@@ -179,6 +179,43 @@ router.get('/:id', async (req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
+// GET /grievances/:id/audio
+// Streams the stored audio file for a grievance. Citizen-scoped: the
+// grievance must belong to req.user.id. Mirrors live-sessions.js's
+// GET /:id/audio pattern — a DB lookup gates access before res.sendFile,
+// so /uploads is never exposed as a public static path and the filename is
+// never trusted from the client.
+// ---------------------------------------------------------------------------
+router.get('/:id/audio', async (req, res, next) => {
+  const citizen_id = req.user.id; // ← token only
+  const { id } = req.params;
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT s.audio_file_ref
+       FROM grievances g
+       JOIN audio_sessions s ON s.grievance_id = g.id
+       WHERE g.id = $1
+         AND g.citizen_id = $2`,
+      [id, citizen_id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
+
+    const { audio_file_ref } = rows[0];
+    if (!audio_file_ref) {
+      return res.status(404).json({ error: 'No audio file for this grievance' });
+    }
+
+    const file_path = path.join(uploads_dir, audio_file_ref);
+    return res.sendFile(file_path, (err) => {
+      if (err && !res.headersSent) next(err);
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // POST /grievances/:id/followup
 // Creates a new Grievance linked via related_grievance_id.
 // Verifies the original grievance belongs to this citizen before proceeding —
@@ -281,11 +318,13 @@ router.post('/:id/transcribe', async (req, res, next) => {
         )
       )
       .catch((err) => {
+        // Log only — do not touch grievance.status. Flipping it to a
+        // synthetic 'failed' state would permanently strand the grievance
+        // at a lifecycle point the enum was never designed to recover from
+        // (e.g. a 'routed' grievance has no path back to 'routed' from
+        // 'failed'). Leaving status untouched means retrying /transcribe is
+        // always safe — the UI's retry path relies on this.
         console.error(`ASR failed for grievance ${id}:`, err.message);
-        return pool.query(
-          `UPDATE grievances SET status = 'failed' WHERE id = $1`,
-          [id]
-        );
       });
   } catch (err) {
     next(err);

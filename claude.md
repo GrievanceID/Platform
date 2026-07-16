@@ -44,10 +44,17 @@ decision. Do not extend or generalize any of these without an explicit reason.
   demo** — `GET /grievances` in `grievances.employee.js` no longer filters by
   `institution_id`; any employee sees every grievance regardless of
   institution. In production, employees only see grievances routed to their
-  institution (FR-8). This loosening applies ONLY to that one list query —
-  every other route in that file (`:id`, `/notes`, `/status`, `/flag`,
-  `/override-category`, `/transcribe`) still scopes strictly on
-  `req.user.institution_id`.
+  institution (FR-8).
+- **Employee grievance detail endpoint institution-scoping also removed for
+  prototype demo** — mirrors the list endpoint loosening. `GET /grievances/:id`
+  in `grievances.employee.js` no longer filters by `institution_id` (404 only
+  if the id doesn't exist at all); `GET /grievances/:id/notes` had to be
+  loosened the same way, otherwise it would silently return an empty notes
+  list for a cross-institution grievance the employee can now open — an
+  inconsistent state, not a security boundary, so it was fixed to match.
+  `/status`, `/flag`, `/override-category`, and `/transcribe` in that file
+  still scope strictly on `req.user.institution_id` — only list, detail, and
+  notes are loosened.
 - **Citizen transcription access** — `POST /grievances/:id/transcribe` is now
   reachable by both the `employee` and `citizen` roles (defined once in each
   role's router, scoped respectively to `institution_id` and `citizen_id`).

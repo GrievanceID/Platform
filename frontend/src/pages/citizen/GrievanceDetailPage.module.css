@@ -119,6 +119,18 @@
   margin-top: var(--space-2);
 }
 
+/* ── Audio player ── */
+.audio_player {
+  width: 100%;
+  height: 40px;
+}
+
+.audio_loading {
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+  margin: var(--space-2) 0;
+}
+
 .transcript_placeholder {
   font-size: var(--text-sm);
   color: var(--color-text-muted);
