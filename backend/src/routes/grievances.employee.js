@@ -1,9 +1,13 @@
 'use strict';
 
 const { Router } = require('express');
+const path = require('path');
 const pool = require('../db/pool');
 const { authenticate, gate_role } = require('../middleware/auth');
 const { write_audit } = require('../db/audit');
+const { run_asr } = require('../lib/asr-runner');
+
+const uploads_dir = path.join(__dirname, '../../uploads');
 
 const router = Router();
 
@@ -23,11 +27,16 @@ router.use(authenticate, gate_role('employee'));
 
 // ---------------------------------------------------------------------------
 // GET /grievances
-// Returns only grievances routed to req.user.institution_id.
+//
+// PROTOTYPE SHORTCUT (see CLAUDE.md "Employee grievance list scoping"): the
+// institution_id filter is deliberately removed from this query. Any
+// authenticated employee, regardless of institution, sees every grievance
+// in the list. GET /:id below has the same loosening (see CLAUDE.md
+// "Employee grievance detail scoping"). /status, /flag, /override-category,
+// /transcribe still filter on req.user.institution_id exactly as before —
+// see FIX 2 note on /notes below for why that one also had to change.
 // ---------------------------------------------------------------------------
 router.get('/', async (req, res, next) => {
-  const institution_id = req.user.institution_id; // ← token only, always
-
   try {
     const { rows } = await pool.query(
       `SELECT
@@ -43,9 +52,7 @@ router.get('/', async (req, res, next) => {
          cf.human_review_flag
        FROM grievances g
        LEFT JOIN case_files cf ON cf.grievance_id = g.id
-       WHERE g.institution_id = $1
-       ORDER BY g.created_at DESC`,
-      [institution_id]
+       ORDER BY g.created_at DESC`
     );
     // citizen_id intentionally absent — reference ID (g.id) is the only identifier returned.
     return res.json({ grievances: rows });
@@ -56,12 +63,15 @@ router.get('/', async (req, res, next) => {
 
 // ---------------------------------------------------------------------------
 // GET /grievances/:id
-// 404 if grievance.institution_id !== req.user.institution_id.
-// Same approach: institution_id in the WHERE clause means cross-institution
-// rows produce zero results — same response as a missing grievance.
+//
+// PROTOTYPE SHORTCUT (see CLAUDE.md "Employee grievance detail scoping"):
+// institution_id filter removed from this query, mirroring the list endpoint
+// above — any authenticated employee can open any grievance by id, regardless
+// of institution. 404 only if the id doesn't exist at all. Authentication
+// (gate_role('employee') at the top of this router) is unchanged; only the
+// institution ownership check is gone from this route.
 // ---------------------------------------------------------------------------
 router.get('/:id', async (req, res, next) => {
-  const institution_id = req.user.institution_id; // ← token only
   const { id } = req.params;
 
   try {
@@ -73,6 +83,8 @@ router.get('/:id', async (req, res, next) => {
          g.related_grievance_id,
          g.flag_reason,
          g.created_at,
+         g.citizen_confirmed_transcript,
+         s.audio_file_ref,
          s.raw_transcript,
          s.diarized_transcript,
          cf.category,
@@ -84,9 +96,8 @@ router.get('/:id', async (req, res, next) => {
        FROM grievances g
        LEFT JOIN audio_sessions s ON s.grievance_id = g.id
        LEFT JOIN case_files cf ON cf.grievance_id = g.id
-       WHERE g.id = $1
-         AND g.institution_id = $2`,
-      [id, institution_id]
+       WHERE g.id = $1`,
+      [id]
     );
     // citizen_id intentionally absent — employees identify cases by g.id only.
     if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
@@ -133,22 +144,25 @@ router.patch('/:id/status', async (req, res, next) => {
 // ---------------------------------------------------------------------------
 // GET /grievances/:id/notes
 // Returns all notes for a grievance (both internal and citizen-visible).
-// Only accessible to authenticated employees at the correct institution.
+//
+// PROTOTYPE SHORTCUT (see CLAUDE.md "Employee grievance detail scoping"):
+// institution_id filter removed here too. Without this change, GET /:id
+// would show a grievance from another institution but this endpoint would
+// silently return an empty notes list for the same id (zero rows from the
+// institution_id join condition, not a 404/403) — an inconsistent, confusing
+// state now that GET /:id itself is unscoped. Any authenticated employee can
+// read notes for any grievance by id.
 // ---------------------------------------------------------------------------
 router.get('/:id/notes', async (req, res, next) => {
-  const institution_id = req.user.institution_id; // ← token only
   const { id: grievance_id } = req.params;
 
   try {
-    // Scope check in the JOIN — if grievance doesn't belong to this institution, zero rows.
     const { rows } = await pool.query(
       `SELECT n.id, n.grievance_id, n.author_id, n.text, n.is_citizen_visible, n.created_at
        FROM grievance_notes n
-       JOIN grievances g ON g.id = n.grievance_id
        WHERE n.grievance_id = $1
-         AND g.institution_id = $2
        ORDER BY n.created_at ASC`,
-      [grievance_id, institution_id]
+      [grievance_id]
     );
     return res.json({ notes: rows });
   } catch (err) {
@@ -302,6 +316,70 @@ router.post('/:id/override-category', async (req, res, next) => {
     next(err);
   } finally {
     client.release();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// POST /grievances/:id/transcribe
+// Role gating: Employee, scoped to req.user.institution_id — same as every
+// other route in this file, no exception. Reviewer is deliberately excluded:
+// Reviewer's entire contract in this codebase (grievances.reviewer.js) is
+// de-identified read access plus routing decisions on the pending_review
+// queue, which only exists after transcription + categorization already ran.
+//
+// Consequence of strict institution_id scoping: a grievance is only
+// transcribable here once it has already been routed to an institution
+// (g.institution_id is set). Freshly submitted, not-yet-routed grievances
+// (institution_id IS NULL) are invisible to every Employee route in this
+// file — this endpoint does not carve out an exception, since doing so would
+// let any employee act on any citizen's unrouted grievance before routing
+// even happens, violating FR-8. Wiring transcription into the pre-routing
+// stage of the pipeline (UC-16) is a categorization-service concern, not an
+// Employee-triggered action, and out of scope for this prototype pass.
+// ---------------------------------------------------------------------------
+router.post('/:id/transcribe', async (req, res, next) => {
+  const institution_id = req.user.institution_id; // ← token only
+  const { id } = req.params;
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT g.id, g.status, s.audio_file_ref
+       FROM grievances g
+       LEFT JOIN audio_sessions s ON s.grievance_id = g.id
+       WHERE g.id = $1
+         AND g.institution_id = $2`,
+      [id, institution_id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Not found' });
+
+    const grievance = rows[0];
+    if (!grievance.audio_file_ref) {
+      return res.status(400).json({ error: 'No audio file for this grievance' });
+    }
+
+    res.status(202).json({ status: 'processing' });
+
+    const wav_path = path.join(uploads_dir, grievance.audio_file_ref);
+    run_asr(wav_path)
+      .then((result) =>
+        pool.query(
+          `UPDATE audio_sessions SET raw_transcript = $1 WHERE grievance_id = $2`,
+          [result.full_text, id]
+        ).then(() =>
+          pool.query(`UPDATE grievances SET status = 'transcribed' WHERE id = $1`, [id])
+        )
+      )
+      .catch((err) => {
+        // Log only — do not touch grievance.status. Flipping it to a
+        // synthetic 'failed' state would permanently strand the grievance
+        // at a lifecycle point the enum was never designed to recover from
+        // (e.g. a 'routed' grievance has no path back to 'routed' from
+        // 'failed'). Leaving status untouched means retrying /transcribe is
+        // always safe — the UI's retry path relies on this.
+        console.error(`ASR failed for grievance ${id}:`, err.message);
+      });
+  } catch (err) {
+    next(err);
   }
 });
 

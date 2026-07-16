@@ -13,6 +13,57 @@ architectural decisions. This file is operating rules, not the spec itself.
   - Identity service (Inji Certify / eSignet, later phase) — `identity-layer` repo
 - Postgres for storage
 
+### ASR integration — current state (prototype shortcut, 2026-07-15)
+
+The `speech-processing` FastAPI service above does not exist yet. As an interim
+measure, the platform backend spawns `run_combined_whisperx.py` directly as a
+Node.js `child_process` (see `backend/src/lib/asr-runner.js`, used from
+`POST /live-sessions/:id/transcribe` and `POST /grievances/:id/transcribe`).
+The Python venv/script paths are configured via `ASR_PYTHON_PATH` /
+`ASR_SCRIPT_PATH` / `ASR_MODEL_PATH` in `.env`, not hardcoded in route handlers.
+
+This is a deliberate, temporary shortcut — not the target architecture. When the
+`speech-processing` FastAPI service is built, `asr-runner.js` should be replaced
+with an HTTP call to its `/transcribe` endpoint (per NFR-4, ASR should run behind
+a stable HTTP API contract), and the direct-spawn code path removed. Until then,
+treat the spawn-based integration as authoritative — do not remove it expecting
+an HTTP service that isn't there.
+
+### Prototype authorization loosenings — grievance workflow demo (2026-07-15)
+
+The following deliberately loosen constraints elsewhere in this file, for the
+prototype demo only. Each is a named, temporary shortcut — not a target-state
+decision. Do not extend or generalize any of these without an explicit reason.
+
+- **Grievance auto-routing on submission** — `POST /grievances` (citizen) now
+  auto-assigns the first institution (`SELECT id FROM institutions LIMIT 1`)
+  and sets status directly to `routed`, skipping Reviewer confirmation
+  entirely. In production, grievances flow through categorization →
+  `pending_review` → Reviewer confirmation before routing (UC-16, FR-4).
+- **Employee grievance list scoping is temporarily removed for prototype
+  demo** — `GET /grievances` in `grievances.employee.js` no longer filters by
+  `institution_id`; any employee sees every grievance regardless of
+  institution. In production, employees only see grievances routed to their
+  institution (FR-8).
+- **Employee grievance detail endpoint institution-scoping also removed for
+  prototype demo** — mirrors the list endpoint loosening. `GET /grievances/:id`
+  in `grievances.employee.js` no longer filters by `institution_id` (404 only
+  if the id doesn't exist at all); `GET /grievances/:id/notes` had to be
+  loosened the same way, otherwise it would silently return an empty notes
+  list for a cross-institution grievance the employee can now open — an
+  inconsistent state, not a security boundary, so it was fixed to match.
+  `/status`, `/flag`, `/override-category`, and `/transcribe` in that file
+  still scope strictly on `req.user.institution_id` — only list, detail, and
+  notes are loosened.
+- **Citizen transcription access** — `POST /grievances/:id/transcribe` is now
+  reachable by both the `employee` and `citizen` roles (defined once in each
+  role's router, scoped respectively to `institution_id` and `citizen_id`).
+  Previously employee-only. Citizens additionally get
+  `PATCH /grievances/:id/confirm-transcript` (citizen-only, scoped to
+  `citizen_id`) to mark their own transcript reviewed — this does not permit
+  editing transcript text, only setting the `citizen_confirmed_transcript`
+  boolean.
+
 ## Hard constraints — do not violate
 
 - NO cloud AI APIs, ever. No OpenAI/Anthropic/etc. calls for ASR or categorization. Local/local-network only.

@@ -196,7 +196,8 @@
     "resolved": "Résolue",
     "recording": "En cours",
     "pending_processing": "En attente de traitement",
-    "processing": "En traitement"
+    "processing": "En traitement",
+    "failed": "Échec"
   },
   "login": {
     "subtitle": "Plateforme de gestion des réclamations citoyennes",
@@ -334,7 +335,8 @@
     "draft_banner_title": "Brouillon enregistré",
     "draft_banner_body": "Vous avez un brouillon non soumis. Voulez-vous le reprendre ou repartir de zéro ?",
     "draft_resume_btn": "Reprendre le brouillon",
-    "draft_discard_btn": "Repartir de zéro"
+    "draft_discard_btn": "Repartir de zéro",
+    "detail_section_audio": "Audio soumis"
   },
   "submit": {
     "title": "Soumettre une réclamation",
@@ -510,7 +512,8 @@
     "session_detail_summary_pending": "Non disponible — le pipeline d'analyse IA n'est pas encore connecté.",
     "session_detail_category_label": "Catégorie IA",
     "session_detail_category_pending": "Non disponible — le pipeline de catégorisation n'est pas encore connecté.",
-    "session_detail_ai_note": "Ces champs seront remplis automatiquement une fois le service de traitement local connecté. Aucune donnée n'est envoyée vers des services cloud."
+    "session_detail_ai_note": "Ces champs seront remplis automatiquement une fois le service de traitement local connecté. Aucune donnée n'est envoyée vers des services cloud.",
+    "case_no_audio": "Aucun audio soumis"
   },
   "admin": {
     "nav_grievances": "Réclamations",
@@ -595,5 +598,18 @@
     "success": "Signalement envoyé. Merci.",
     "error": "Impossible d'envoyer le signalement. Veuillez réessayer.",
     "cancel_btn": "Annuler"
+  },
+  "transcribe": {
+    "btn_label": "Transcrire",
+    "in_progress": "Transcription en cours...",
+    "failed": "Échec de la transcription",
+    "retry_btn": "Réessayer",
+    "confirm_btn": "Confirmer la transcription",
+    "confirming": "Confirmation en cours...",
+    "confirmed_badge": "✓ Confirmé par le citoyen",
+    "pending_confirmation_note": "En attente de confirmation du citoyen",
+    "confirm_err": "Échec de la confirmation. Réessayez.",
+    "timeout_msg": "Transcription en cours — rechargez la page dans quelques minutes",
+    "refresh_btn": "Recharger la page"
   }
 }

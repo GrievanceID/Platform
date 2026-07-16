@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Card, Button, StatusBadge, ReportIssueModal } from '../../components/ui';
@@ -39,6 +39,83 @@ export function EmployeeCasePage() {
   const [note_submitting, set_note_submitting] = useState(false);
   const [note_err, set_note_err] = useState('');
   const [notes_loading, set_notes_loading] = useState(false);
+
+  // Transcription trigger + poll state. Grievances have no dedicated
+  // "processing" status value, so the in-progress state is tracked
+  // client-side. Backend no longer flips grievance.status to 'failed' on ASR
+  // failure (see asr-runner.js / grievances.employee.js — failure is logged
+  // server-side only, status is left untouched so a stuck grievance is always
+  // retryable). So there is no status value to poll for on failure; instead
+  // we cap the number of polls. CPU inference on short clips can take ~3-5
+  // minutes, so the cap is generous (6 minutes) and, on expiry, does NOT
+  // claim failure — transcribe_timeout just stops polling and tells the
+  // employee to check back / refresh; transcribe_error is reserved for the
+  // POST to /transcribe itself failing.
+  const [transcribing, set_transcribing] = useState(false);
+  const [transcribe_error, set_transcribe_error] = useState(false);
+  const [transcribe_timeout, set_transcribe_timeout] = useState(false);
+  const poll_ref = useRef(null);
+  const poll_count_ref = useRef(0);
+  const MAX_TRANSCRIBE_POLLS = 36; // 36 * 10s = 6 minutes
+
+  function stop_polling() {
+    if (poll_ref.current) {
+      clearInterval(poll_ref.current);
+      poll_ref.current = null;
+    }
+  }
+
+  function start_polling() {
+    stop_polling();
+    poll_count_ref.current = 0;
+    poll_ref.current = setInterval(async () => {
+      try {
+        const { data } = await api_request(`/grievances/${id}`, { token });
+        set_grievance(data.grievance);
+        if (data.grievance?.raw_transcript || data.grievance?.diarized_transcript) {
+          set_transcribing(false);
+          stop_polling();
+          return;
+        }
+      } catch {
+        // transient poll failure — keep polling, the next tick may succeed
+      }
+
+      poll_count_ref.current += 1;
+      if (poll_count_ref.current >= MAX_TRANSCRIBE_POLLS) {
+        set_transcribing(false);
+        set_transcribe_timeout(true);
+        stop_polling();
+      }
+    }, 10000);
+  }
+
+  async function handle_transcribe() {
+    set_transcribe_error(false);
+    set_transcribe_timeout(false);
+    set_transcribing(true);
+    try {
+      await api_request(`/grievances/${id}/transcribe`, { method: 'POST', token });
+      start_polling();
+    } catch {
+      set_transcribing(false);
+      set_transcribe_error(true);
+    }
+  }
+
+  async function handle_manual_refresh() {
+    try {
+      const { data } = await api_request(`/grievances/${id}`, { token });
+      set_grievance(data.grievance);
+      if (data.grievance?.raw_transcript || data.grievance?.diarized_transcript) {
+        set_transcribe_timeout(false);
+      }
+    } catch {
+      // leave the timeout notice up — the employee can retry the button again
+    }
+  }
+
+  useEffect(() => stop_polling, []);
 
   useEffect(() => {
     if (!token) return;
@@ -182,14 +259,62 @@ export function EmployeeCasePage() {
             </dl>
           </Card>
 
-          {/* ── Transcript ── */}
+          {/* ── Transcript ──
+              State machine (FIX 4):
+              - no audio at all             → "No audio submitted"
+              - audio, no transcript yet    → Transcribe button / spinner while polling
+              - transcript, not confirmed   → text + "Pending citizen confirmation"
+              - transcript, confirmed       → text + "✓ Citizen confirmed" badge, no button
+          */}
           <Card title={t('employee.case_section_transcript')}>
-            {g.raw_transcript || g.diarized_transcript ? (
-              <pre className={styles.transcript}>
-                {g.diarized_transcript ?? g.raw_transcript}
-              </pre>
-            ) : (
-              <p className={styles.muted_italic}>{t('employee.case_transcript_pending')}</p>
+            {!g.audio_file_ref && (
+              <p className={styles.muted_italic}>{t('employee.case_no_audio')}</p>
+            )}
+
+            {g.audio_file_ref && !g.raw_transcript && !g.diarized_transcript && transcribing && (
+              <p className={styles.transcribe_status}>
+                <span className={styles.transcribe_spinner} aria-hidden="true" />
+                {t('transcribe.in_progress')}
+              </p>
+            )}
+
+            {g.audio_file_ref && !g.raw_transcript && !g.diarized_transcript
+              && !transcribing && transcribe_timeout && (
+              <div className={styles.transcribe_row}>
+                <p className={styles.transcribe_status}>{t('transcribe.timeout_msg')}</p>
+                <Button variant="secondary" size="sm" onClick={handle_manual_refresh}>
+                  {t('transcribe.refresh_btn')}
+                </Button>
+              </div>
+            )}
+
+            {g.audio_file_ref && !g.raw_transcript && !g.diarized_transcript
+              && !transcribing && !transcribe_timeout && (
+              <div className={styles.transcribe_row}>
+                <Button variant="secondary" size="sm" onClick={handle_transcribe}>
+                  {transcribe_error ? t('transcribe.retry_btn') : t('transcribe.btn_label')}
+                </Button>
+                {transcribe_error && (
+                  <p className={styles.action_error} role="alert">{t('transcribe.failed')}</p>
+                )}
+              </div>
+            )}
+
+            {(g.raw_transcript || g.diarized_transcript) && (
+              <>
+                <pre className={`${styles.transcript} ${styles.transcript_rtl}`} dir="rtl">
+                  {g.diarized_transcript ?? g.raw_transcript}
+                </pre>
+                {g.citizen_confirmed_transcript ? (
+                  <span className={styles.confirmed_badge}>
+                    {t('transcribe.confirmed_badge')}
+                  </span>
+                ) : (
+                  <p className={styles.pending_confirmation_note}>
+                    {t('transcribe.pending_confirmation_note')}
+                  </p>
+                )}
+              </>
             )}
           </Card>
 

@@ -171,6 +171,46 @@
   margin: 0;
 }
 
+/* ── Transcribe action ── */
+.transcribe_row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-5);
+}
+
+.transcribe_status {
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.transcribe_spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--color-border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: transcribe_spin 0.8s linear infinite;
+}
+
+@keyframes transcribe_spin {
+  to { transform: rotate(360deg); }
+}
+
+.transcribe_error {
+  font-size: var(--text-sm);
+  color: #B91C1C;
+}
+
+.transcript_rtl {
+  direction: rtl;
+  text-align: right;
+  font-family: var(--font-sans);
+}
+
 /* Separator before the footer note */
 .ai_note {
   font-size: var(--text-xs);
